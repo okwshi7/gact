@@ -1,0 +1,171 @@
+name: Build Test Deploy To aliyun
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x-deer-erp-prod
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GO_VERSION: '1.25.4'
+      APP_NAME: x-deer-erp
+      SERVICE_NAME: zz-erp
+      APP_ROOT: /opt/1panel/www/sites/47.102.142.243-39000/bin
+      HEALTHCHECK_URL: http://127.0.0.1:8080/api/v1/test
+      KEEP_RELEASES: '5'
+      RELEASE_ID: ${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+      DEPLOY_HOST: ${{ secrets.ALIYUN_HOST }}
+      DEPLOY_PORT: ${{ secrets.ALIYUN_PORT }}
+      DEPLOY_USER: ${{ secrets.ALIYUN_USER }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Validate deploy settings
+        run: |
+          test -n "${DEPLOY_HOST}" || { echo "ALIYUN_HOST is empty"; exit 1; }
+          test -n "${DEPLOY_PORT}" || { echo "ALIYUN_PORT is empty"; exit 1; }
+          test -n "${DEPLOY_USER}" || { echo "ALIYUN_USER is empty"; exit 1; }
+          test -n "${HEALTHCHECK_URL}" || { echo "HEALTHCHECK_URL is empty"; exit 1; }
+
+      - name: Go Test
+        run: go test ./...
+
+      - name: Build Linux Binary
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+          go build -trimpath -ldflags "-s -w" -o "dist/${APP_NAME}" .
+
+      - name: Package Artifact
+        run: |
+          tar -C dist -czf "dist/${APP_NAME}-${RELEASE_ID}.tar.gz" "${APP_NAME}"
+
+      - name: Setup SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.ALIYUN_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.ALIYUN_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          test -s ~/.ssh/id_ed25519 || { echo "ALIYUN_SSH_KEY is empty"; exit 1; }
+          test -s ~/.ssh/known_hosts || { echo "ALIYUN_KNOWN_HOSTS is empty"; exit 1; }
+
+      - name: Upload Artifact
+        run: |
+          scp -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -P "${DEPLOY_PORT}" \
+            "dist/${APP_NAME}-${RELEASE_ID}.tar.gz" \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/${APP_NAME}-${RELEASE_ID}.tar.gz"
+
+      - name: Deploy And Restart
+        run: |
+          ssh -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -p "${DEPLOY_PORT}" \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "APP_NAME=${APP_NAME} SERVICE_NAME=${SERVICE_NAME} APP_ROOT=${APP_ROOT} RELEASE_ID=${RELEASE_ID} HEALTHCHECK_URL=${HEALTHCHECK_URL} KEEP_RELEASES=${KEEP_RELEASES} bash -s" <<'EOF'
+          set -euo pipefail
+
+          RELEASE_DIR="${APP_ROOT}/releases/${RELEASE_ID}"
+          CURRENT_LINK="${APP_ROOT}/current"
+          PACKAGE="/tmp/${APP_NAME}-${RELEASE_ID}.tar.gz"
+          PREVIOUS_RELEASE_DIR=""
+
+          health_check() {
+            local url="$1"
+            local attempts="$2"
+            local delay="$3"
+
+            local i
+            for i in $(seq 1 "${attempts}"); do
+              if curl -fsS --max-time 5 "${url}" >/dev/null; then
+                echo "Health check passed: ${url}"
+                return 0
+              fi
+              echo "Health check failed (${i}/${attempts}), retrying in ${delay}s..."
+              sleep "${delay}"
+            done
+            return 1
+          }
+
+          rollback() {
+            if [[ -z "${PREVIOUS_RELEASE_DIR}" || ! -d "${PREVIOUS_RELEASE_DIR}" ]]; then
+              echo "Rollback skipped: no previous release found."
+              return 1
+            fi
+
+            echo "Rolling back to ${PREVIOUS_RELEASE_DIR}"
+            ln -sfnT "${PREVIOUS_RELEASE_DIR}" "${CURRENT_LINK}"
+            sudo systemctl restart "${SERVICE_NAME}"
+            sudo systemctl is-active --quiet "${SERVICE_NAME}"
+            health_check "${HEALTHCHECK_URL}" 12 5
+          }
+
+          mkdir -p "${APP_ROOT}/releases"
+
+          if [[ -L "${CURRENT_LINK}" ]]; then
+            PREVIOUS_RELEASE_DIR="$(readlink -f "${CURRENT_LINK}")"
+          elif [[ -e "${CURRENT_LINK}" ]]; then
+            echo "Removing unexpected non-symlink current path: ${CURRENT_LINK}"
+            rm -rf "${CURRENT_LINK}"
+          fi
+
+          rm -rf "${RELEASE_DIR}"
+          mkdir -p "${RELEASE_DIR}"
+
+          tar -xzf "${PACKAGE}" -C "${RELEASE_DIR}"
+          chmod +x "${RELEASE_DIR}/${APP_NAME}"
+
+          ln -sfnT "${RELEASE_DIR}" "${CURRENT_LINK}"
+
+          if ! sudo systemctl restart "${SERVICE_NAME}"; then
+            echo "Service restart failed."
+            rollback || true
+            exit 1
+          fi
+
+          if ! sudo systemctl is-active --quiet "${SERVICE_NAME}"; then
+            echo "Service is not active after restart."
+            rollback || true
+            exit 1
+          fi
+
+          if ! health_check "${HEALTHCHECK_URL}" 12 5; then
+            echo "New release failed health check."
+            rollback || true
+            exit 1
+          fi
+
+          rm -f "${PACKAGE}"
+
+          mapfile -t old_releases < <(ls -1dt "${APP_ROOT}"/releases/* 2>/dev/null | tail -n +"$((KEEP_RELEASES + 1))" || true)
+          if [[ "${#old_releases[@]}" -gt 0 ]]; then
+            printf '%s\0' "${old_releases[@]}" | xargs -0 rm -rf
+          fi
+
+          echo "Deploy succeeded. Current release: $(readlink -f "${CURRENT_LINK}")"
+          EOF
