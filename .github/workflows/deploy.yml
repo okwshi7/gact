@@ -23,7 +23,7 @@ jobs:
       APP_NAME: x-deer-erp
       SERVICE_NAME: zz-erp
       APP_ROOT: /opt/1panel/www/sites/47.102.142.243-39000/bin
-      HEALTHCHECK_URL: http://127.0.0.1:8080/api/v1/test
+      HEALTHCHECK_URL: http://127.0.0.1:9090/api/v1/test
       KEEP_RELEASES: '5'
       RELEASE_ID: ${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
       DEPLOY_HOST: ${{ secrets.ALIYUN_HOST }}
